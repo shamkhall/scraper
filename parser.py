@@ -242,6 +242,7 @@ def parse_car_detail(raw_html: str, url: str) -> CarListing:
     return CarListing(
         listing_id=listing_id,
         url=url,
+        slug=url.split("/autos/")[-1] if "/autos/" in url else None,
         vin=vin,
         make=props.get("Marka"),
         model=props.get("Model"),
