@@ -1,6 +1,7 @@
 import asyncio
 import random
 import aiohttp
+from logger import log
 
 USER_AGENTS = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
@@ -40,15 +41,14 @@ async def fetch(
             ) as resp:
                 if resp.status == 429:
                     wait = (2 ** attempt) * 2
+                    log.warning("429 on %s — waiting %ds", url, wait)
                     await asyncio.sleep(wait)
                     continue
                 if resp.status == 403:
-                    raise aiohttp.ClientResponseError(
-                        resp.request_info,
-                        resp.history,
-                        status=403,
-                        message="Blocked (403 Forbidden)",
-                    )
+                    wait = 30 * (attempt + 1)
+                    log.warning("403 on %s — Cloudflare cooldown %ds (attempt %d/%d)", url, wait, attempt + 1, max_retries)
+                    await asyncio.sleep(wait)
+                    continue
                 resp.raise_for_status()
                 return await resp.text(encoding="utf-8")
         except (aiohttp.ClientError, asyncio.TimeoutError):
