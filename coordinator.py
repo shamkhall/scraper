@@ -3,6 +3,7 @@ import aiohttp
 from config import Config
 from db import MongoDB
 from http_client import fetch
+from logger import log
 from parser import parse_total_pages, extract_listing_urls, extract_listing_id
 
 
@@ -32,7 +33,7 @@ class Coordinator:
         Sends poison pills (None) when done to shut down workers.
         """
         total_pages = await self._get_total_pages()
-        print(f"[Coordinator] Found {total_pages} listing pages")
+        log.info("Found %d listing pages", total_pages)
 
         # Estimate total for progress tracking (~36 listings/page)
         if self.stats:
@@ -58,7 +59,7 @@ class Coordinator:
             for i, result in enumerate(results):
                 page_num = batch_start + i
                 if isinstance(result, Exception):
-                    print(f"[Coordinator] Page {page_num} failed: {result}")
+                    log.warning("Page %d failed: %s", page_num, result)
                     continue
                 urls = extract_listing_urls(result)
                 batch_urls.extend(urls)
@@ -77,18 +78,18 @@ class Coordinator:
                 await self.queue.put(url)
                 self.total_urls_queued += 1
 
-            print(
-                f"[Coordinator] Pages {batch_start}-{batch_end - 1} | "
-                f"Queued: {self.total_urls_queued} | Skipped: {self.total_urls_skipped}"
+            log.info(
+                "Pages %d-%d | Queued: %d | Skipped: %d",
+                batch_start, batch_end - 1, self.total_urls_queued, self.total_urls_skipped,
             )
 
         # Poison pills to shut down workers
         for _ in range(self.cfg.MAX_WORKERS):
             await self.queue.put(None)
 
-        print(
-            f"[Coordinator] Done. Queued {self.total_urls_queued} URLs "
-            f"({self.total_urls_skipped} skipped as already scraped)"
+        log.info(
+            "Done. Queued %d URLs (%d skipped as already scraped)",
+            self.total_urls_queued, self.total_urls_skipped,
         )
         return self.total_urls_queued
 

@@ -5,12 +5,13 @@ from config import Config
 from coordinator import Coordinator
 from worker import Worker, Stats
 from db import MongoDB
+from logger import log, setup_logger
 
 
 async def run(cfg: Config):
     db = MongoDB(cfg)
     existing = await db.count_listings()
-    print(f"[Main] MongoDB: {existing} existing listings in '{cfg.MONGO_DB}'")
+    log.info("MongoDB: %d existing listings in '%s'", existing, cfg.MONGO_DB)
 
     queue = asyncio.Queue(maxsize=cfg.MAX_WORKERS * cfg.QUEUE_MAXSIZE_MULTIPLIER)
     stats = Stats()
@@ -39,20 +40,21 @@ async def run(cfg: Config):
     stats.summary()
 
     final_count = await db.count_listings()
-    print(f"[Main] MongoDB now has {final_count} listings")
+    log.info("MongoDB now has %d listings", final_count)
     db.close()
 
 
 def main():
     cfg = Config()
+    setup_logger(level=cfg.LOG_LEVEL)
 
     # Allow overriding workers from CLI: python main.py --workers 5
     if "--workers" in sys.argv:
         idx = sys.argv.index("--workers")
         cfg.MAX_WORKERS = int(sys.argv[idx + 1])
-        print(f"[Main] Overriding workers to {cfg.MAX_WORKERS}")
+        log.info("Overriding workers to %d", cfg.MAX_WORKERS)
 
-    print(f"[Main] Starting scraper: {cfg.MAX_WORKERS} workers, batch size {cfg.PAGE_BATCH_SIZE}")
+    log.info("Starting scraper: %d workers, batch size %d", cfg.MAX_WORKERS, cfg.PAGE_BATCH_SIZE)
     asyncio.run(run(cfg))
 
 

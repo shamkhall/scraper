@@ -4,6 +4,7 @@ import aiohttp
 from config import Config
 from db import MongoDB
 from http_client import fetch
+from logger import log
 from parser import parse_car_detail
 
 
@@ -28,7 +29,7 @@ class Stats:
         async with self._lock:
             self.failed += 1
             self.failed_urls.append(url)
-            print(f"[Worker] FAILED {url}: {error}")
+            log.error("FAILED %s: %s", url, error)
             await self._maybe_log()
 
     async def _maybe_log(self):
@@ -40,26 +41,26 @@ class Stats:
         rate = self.scraped / (elapsed / 60) if elapsed > 0 else 0
         total = self.scraped + self.failed
         pct = (total / self.total_expected * 100) if self.total_expected > 0 else 0
-        print(
-            f"[Progress] {total}/{self.total_expected} ({pct:.1f}%) | "
-            f"{rate:.0f}/min | Failed: {self.failed}"
+        log.info(
+            "%d/%d (%.1f%%) | %d/min | Failed: %d",
+            total, self.total_expected, pct, rate, self.failed,
         )
 
     def summary(self):
         elapsed = time.monotonic() - self._start_time
         mins = elapsed / 60
-        print(f"\n{'=' * 50}")
-        print(f"Scraping complete!")
-        print(f"  Scraped: {self.scraped}")
-        print(f"  Failed:  {self.failed}")
-        print(f"  Time:    {mins:.1f} minutes")
+        log.info("=" * 50)
+        log.info("Scraping complete!")
+        log.info("  Scraped: %d", self.scraped)
+        log.info("  Failed:  %d", self.failed)
+        log.info("  Time:    %.1f minutes", mins)
         if self.scraped > 0:
-            print(f"  Rate:    {self.scraped / mins:.0f}/min")
+            log.info("  Rate:    %d/min", self.scraped / mins)
         if self.failed_urls:
-            print(f"\nFailed URLs:")
+            log.warning("Failed URLs:")
             for url in self.failed_urls:
-                print(f"  {url}")
-        print(f"{'=' * 50}")
+                log.warning("  %s", url)
+        log.info("=" * 50)
 
 
 class Worker:

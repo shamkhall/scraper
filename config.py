@@ -20,3 +20,4 @@ class Config:
     RETRY_BACKOFF: float = 1.5
 
     QUEUE_MAXSIZE_MULTIPLIER: int = 4
+    LOG_LEVEL: str = field(default_factory=lambda: os.getenv("LOG_LEVEL", "INFO"))
