@@ -2,6 +2,14 @@ import asyncio
 import nodriver as uc
 from logger import log
 
+CLOUDFLARE_MARKERS = ["Just a moment", "Checking your browser", "Verifying you are human"]
+
+
+def _is_cloudflare_page(content: str) -> bool:
+    """Check if content looks like a Cloudflare challenge page."""
+    snippet = content[:1000]
+    return any(marker in snippet for marker in CLOUDFLARE_MARKERS)
+
 
 class BrowserFetcher:
     """Uses nodriver (undetected Chrome) to fetch pages through Cloudflare."""
@@ -34,28 +42,48 @@ class BrowserFetcher:
         async with self._lock:
             for attempt in range(max_retries):
                 try:
-                    await self._page.get(url, new_tab=False)
-                    # Wait for content
+                    # Navigate with timeout
+                    try:
+                        await asyncio.wait_for(
+                            self._page.get(url, new_tab=False),
+                            timeout=20,
+                        )
+                    except asyncio.TimeoutError:
+                        log.warning("Navigation timeout for %s (attempt %d)", url, attempt + 1)
+                        if attempt == max_retries - 1:
+                            raise
+                        await asyncio.sleep(2)
+                        continue
+
+                    # Wait for real content
                     for _ in range(15):
                         await self._page.sleep(0.2)
                         content = await self._page.get_content()
-                        if len(content) > 3000 and "Just a moment" not in content[:500]:
+                        if len(content) > 3000 and not _is_cloudflare_page(content):
                             return content
-                    # Final attempt
+
+                    # Final check with Cloudflare validation
                     content = await self._page.get_content()
-                    if len(content) > 3000:
+                    if len(content) > 3000 and not _is_cloudflare_page(content):
                         return content
-                    log.warning("Short response for %s (%d chars), retry %d", url, len(content), attempt + 1)
+
+                    log.warning("Bad response for %s (%d chars, cf=%s), retry %d",
+                                url, len(content), _is_cloudflare_page(content), attempt + 1)
+                except asyncio.TimeoutError:
+                    raise
                 except Exception as e:
                     if attempt == max_retries - 1:
                         raise
                     log.warning("Fetch error for %s: %s (retry %d)", url, e, attempt + 1)
-                    await asyncio.sleep(1)
+                    await asyncio.sleep(2)
             raise RuntimeError(f"Failed to fetch {url}")
 
     def close(self):
         if self._browser:
-            self._browser.stop()
+            try:
+                self._browser.stop()
+            except Exception:
+                pass
             self._browser = None
 
 
@@ -68,10 +96,7 @@ async def init_browser():
 
 
 async def fetch(session, url: str, max_retries: int = 3, **kwargs) -> str:
-    """Fetch a URL through the browser.
-
-    The session param is kept for API compatibility but not used.
-    """
+    """Fetch a URL through the browser."""
     return await _fetcher.fetch(url, max_retries=max_retries)
 
 
