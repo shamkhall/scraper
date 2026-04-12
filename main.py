@@ -5,6 +5,7 @@ from config import Config
 from coordinator import Coordinator
 from worker import Worker, Stats
 from db import MongoDB
+from http_client import close_browser
 from logger import log, setup_logger
 
 
@@ -42,6 +43,7 @@ async def run(cfg: Config):
     final_count = await db.count_listings()
     log.info("MongoDB now has %d listings", final_count)
     db.close()
+    close_browser()
 
 
 def main():
