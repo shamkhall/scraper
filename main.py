@@ -5,7 +5,7 @@ from config import Config
 from coordinator import Coordinator
 from worker import Worker, Stats
 from db import MongoDB
-from http_client import close_browser, init_browser
+from http_client import init_cookies
 from logger import log, setup_logger
 
 
@@ -17,11 +17,17 @@ async def run(cfg: Config):
     queue = asyncio.Queue(maxsize=cfg.MAX_WORKERS * cfg.QUEUE_MAXSIZE_MULTIPLIER)
     stats = Stats()
 
-    # Init browser with tab pool — solves Cloudflare once
-    await init_browser(pool_size=cfg.MAX_WORKERS)
+    # Load and verify cookies from Chrome
+    await init_cookies()
 
-    # Session not used for fetching (browser handles it) but kept for API compat
-    async with aiohttp.ClientSession() as session:
+    connector = aiohttp.TCPConnector(
+        limit=cfg.MAX_WORKERS + cfg.PAGE_BATCH_SIZE,
+        ttl_dns_cache=300,
+        force_close=False,
+        enable_cleanup_closed=True,
+    )
+
+    async with aiohttp.ClientSession(connector=connector) as session:
         coordinator = Coordinator(cfg, queue, session, db, stats)
 
         workers = [
@@ -39,14 +45,12 @@ async def run(cfg: Config):
     final_count = await db.count_listings()
     log.info("MongoDB now has %d listings", final_count)
     db.close()
-    close_browser()
 
 
 def main():
     cfg = Config()
     setup_logger(level=cfg.LOG_LEVEL)
 
-    # Allow overriding workers from CLI: python main.py --workers 5
     if "--workers" in sys.argv:
         idx = sys.argv.index("--workers")
         cfg.MAX_WORKERS = int(sys.argv[idx + 1])
