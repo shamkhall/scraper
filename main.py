@@ -5,7 +5,7 @@ from config import Config
 from coordinator import Coordinator
 from worker import Worker, Stats
 from db import MongoDB
-from http_client import close_browser
+from http_client import close_browser, init_browser
 from logger import log, setup_logger
 
 
@@ -17,17 +17,13 @@ async def run(cfg: Config):
     queue = asyncio.Queue(maxsize=cfg.MAX_WORKERS * cfg.QUEUE_MAXSIZE_MULTIPLIER)
     stats = Stats()
 
-    connector = aiohttp.TCPConnector(
-        limit=cfg.MAX_WORKERS + cfg.PAGE_BATCH_SIZE,
-        ttl_dns_cache=300,
-        force_close=False,
-        enable_cleanup_closed=True,
-    )
+    # Init browser with tab pool — solves Cloudflare once
+    await init_browser(pool_size=cfg.MAX_WORKERS)
 
-    async with aiohttp.ClientSession(connector=connector) as session:
+    # Session not used for fetching (browser handles it) but kept for API compat
+    async with aiohttp.ClientSession() as session:
         coordinator = Coordinator(cfg, queue, session, db, stats)
 
-        # Run coordinator and workers concurrently
         workers = [
             Worker(i, queue, session, db, stats, cfg)
             for i in range(cfg.MAX_WORKERS)

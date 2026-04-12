@@ -4,17 +4,25 @@ from logger import log
 
 
 class BrowserPool:
-    """Manages a nodriver browser instance for fetching pages through Cloudflare."""
+    """Pool of browser tabs for parallel fetching through Cloudflare."""
 
-    def __init__(self):
+    def __init__(self, pool_size: int = 10):
         self._browser = None
-        self._lock = asyncio.Lock()
+        self._tabs: asyncio.Queue = asyncio.Queue()
+        self._pool_size = pool_size
+        self._init_lock = asyncio.Lock()
+        self._ready = False
 
-    async def _ensure_browser(self):
-        if self._browser is None:
-            log.info("Starting undetected Chrome browser...")
+    async def init(self):
+        """Start browser, solve Cloudflare, create tab pool."""
+        async with self._init_lock:
+            if self._ready:
+                return
+
+            log.info("Starting undetected Chrome (%d tabs)...", self._pool_size)
             self._browser = await uc.start()
-            # Solve Cloudflare challenge on first page
+
+            # Solve Cloudflare on first page
             page = await self._browser.get("https://turbo.az/autos")
             log.info("Waiting for Cloudflare challenge...")
             for i in range(60):
@@ -29,26 +37,45 @@ class BrowserPool:
             else:
                 raise RuntimeError("Cloudflare challenge not solved after 60s")
 
-    async def fetch(self, url: str, max_retries: int = 3, **kwargs) -> str:
-        """Fetch a URL using the browser. Thread-safe via lock."""
-        async with self._lock:
-            await self._ensure_browser()
+            # Put the first tab back into the pool
+            await self._tabs.put(page)
+
+            # Create additional tabs
+            for i in range(self._pool_size - 1):
+                tab = await self._browser.get("about:blank")
+                await self._tabs.put(tab)
+
+            log.info("Browser pool ready: %d tabs", self._pool_size)
+            self._ready = True
+
+    async def fetch(self, url: str, max_retries: int = 3) -> str:
+        """Fetch a URL using an available tab from the pool."""
+        await self.init()
+
+        tab = await self._tabs.get()
+        try:
             for attempt in range(max_retries):
                 try:
-                    page = await self._browser.get(url)
-                    await page.sleep(0.5)
-                    content = await page.get_content()
-                    if len(content) < 1000:
-                        # Might be a challenge page, wait longer
-                        await page.sleep(3)
-                        content = await page.get_content()
-                    return content
+                    await tab.get(url)
+                    # Wait for content to load
+                    for _ in range(10):
+                        await tab.sleep(0.3)
+                        content = await tab.get_content()
+                        if len(content) > 2000:
+                            return content
+                    # If content is still small, might be challenge
+                    content = await tab.get_content()
+                    if len(content) > 2000:
+                        return content
+                    log.warning("Short response (%d chars) for %s, retrying...", len(content), url)
                 except Exception as e:
                     if attempt == max_retries - 1:
                         raise
-                    log.warning("Fetch attempt %d failed for %s: %s", attempt + 1, url, e)
-                    await asyncio.sleep(2)
-        raise RuntimeError(f"Failed to fetch {url} after {max_retries} retries")
+                    log.warning("Tab fetch failed for %s (attempt %d): %s", url, attempt + 1, e)
+                    await asyncio.sleep(1)
+            raise RuntimeError(f"Failed to fetch {url} after {max_retries} retries")
+        finally:
+            await self._tabs.put(tab)
 
     def close(self):
         if self._browser:
@@ -59,8 +86,14 @@ class BrowserPool:
 _pool = BrowserPool()
 
 
+async def init_browser(pool_size: int = 10):
+    """Initialize the browser pool. Call before starting workers."""
+    _pool._pool_size = pool_size
+    await _pool.init()
+
+
 async def fetch(session, url: str, max_retries: int = 3, **kwargs) -> str:
-    """Fetch a URL through the undetected browser.
+    """Fetch a URL through the browser tab pool.
 
     The session parameter is kept for API compatibility but not used.
     """
