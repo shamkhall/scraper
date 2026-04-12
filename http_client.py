@@ -40,10 +40,17 @@ class BrowserPool:
             # Put the first tab back into the pool
             await self._tabs.put(page)
 
-            # Create additional tabs
+            # Create additional tabs via JS window.open
             for i in range(self._pool_size - 1):
-                tab = await self._browser.get("about:blank")
-                await self._tabs.put(tab)
+                await page.evaluate("window.open('about:blank', '_blank')")
+                await asyncio.sleep(0.3)
+
+            # Collect all tabs from browser
+            tabs = self._browser.tabs
+            log.info("Browser has %d tabs", len(tabs))
+            for tab in tabs:
+                if tab != page:
+                    await self._tabs.put(tab)
 
             log.info("Browser pool ready: %d tabs", self._pool_size)
             self._ready = True
