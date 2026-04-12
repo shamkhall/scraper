@@ -1,8 +1,7 @@
 import asyncio
-import shutil
-import tempfile
+import os
 import aiohttp
-import browser_cookie3
+from dotenv import load_dotenv
 from logger import log
 
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -16,50 +15,31 @@ def get_headers() -> dict:
     }
 
 
-def load_chrome_cookies() -> dict[str, str]:
-    """Read turbo.az cookies from Chrome's cookie store.
-
-    Copies the cookie file first so Chrome can stay open.
-    """
-    import os
-    cookie_path = os.path.expandvars(
-        r"%LOCALAPPDATA%\Google\Chrome\User Data\Default\Cookies"
-    )
-
-    # Copy cookie file to temp so Chrome doesn't lock us out
-    tmp = None
-    try:
-        tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".db")
-        tmp.close()
-        shutil.copy2(cookie_path, tmp.name)
-        cj = browser_cookie3.chrome(domain_name=".turbo.az", cookie_file=tmp.name)
-        cookies = {c.name: c.value for c in cj}
-        log.info("Loaded %d cookies from Chrome: %s", len(cookies), list(cookies.keys()))
-        return cookies
-    except Exception as e:
-        log.error("Failed to read Chrome cookies: %s", e)
+def load_cookies() -> dict[str, str]:
+    """Load Cloudflare cookies from .env file."""
+    load_dotenv(override=True)
+    cf = os.getenv("CF_CLEARANCE", "")
+    if not cf:
         raise RuntimeError(
-            "Could not read Chrome cookies. Make sure:\n"
-            "  1. You have visited turbo.az in Chrome recently\n"
-            "  2. The page loaded fully (not stuck on 'Just a moment')"
-        ) from e
-    finally:
-        if tmp:
-            try:
-                os.unlink(tmp.name)
-            except OSError:
-                pass
+            "CF_CLEARANCE not set in .env. To get it:\n"
+            "  1. Open turbo.az in Chrome\n"
+            "  2. Press F12 > Application > Cookies > turbo.az\n"
+            "  3. Copy the 'cf_clearance' cookie value\n"
+            "  4. Add to .env: CF_CLEARANCE=<paste value here>"
+        )
+    cookies = {"cf_clearance": cf}
+    log.info("Loaded cf_clearance cookie from .env")
+    return cookies
 
 
 _cookies: dict[str, str] = {}
 
 
 async def init_cookies():
-    """Load cookies from Chrome. Call before starting workers."""
+    """Load and verify Cloudflare cookies."""
     global _cookies
-    _cookies = load_chrome_cookies()
+    _cookies = load_cookies()
 
-    # Verify they work
     async with aiohttp.ClientSession() as session:
         async with session.get(
             "https://turbo.az/autos?page=1",
@@ -70,20 +50,11 @@ async def init_cookies():
             if resp.status == 200:
                 text = await resp.text()
                 if len(text) > 10000:
-                    log.info("Cookies verified — turbo.az returns 200 OK")
+                    log.info("Cookie verified — turbo.az returns 200 OK")
                     return
-            log.error("Cookies invalid — got status %d", resp.status)
             raise RuntimeError(
-                "Chrome cookies didn't work. Open turbo.az in Chrome, "
-                "make sure the page loads fully, then try again."
+                f"Cookie invalid (status {resp.status}). Get a fresh cf_clearance from Chrome DevTools."
             )
-
-
-async def refresh_cookies():
-    """Re-read cookies from Chrome (e.g., after a 403)."""
-    global _cookies
-    log.info("Refreshing cookies from Chrome...")
-    _cookies = load_chrome_cookies()
 
 
 async def fetch(
@@ -93,12 +64,7 @@ async def fetch(
     backoff: float = 1.5,
     timeout: int = 15,
 ) -> str:
-    """Fetch a URL using Chrome's cookies.
-
-    On 403, refreshes cookies from Chrome and retries.
-    """
-    global _cookies
-
+    """Fetch a URL with Cloudflare cookies."""
     for attempt in range(max_retries):
         try:
             async with session.get(
@@ -113,8 +79,9 @@ async def fetch(
                     await asyncio.sleep(wait)
                     continue
                 if resp.status == 403:
-                    log.warning("403 — refreshing Chrome cookies (attempt %d/%d)", attempt + 1, max_retries)
-                    await refresh_cookies()
+                    wait = 30 * (attempt + 1)
+                    log.warning("403 — cookie may be expired. Cooldown %ds (attempt %d/%d)", wait, attempt + 1, max_retries)
+                    await asyncio.sleep(wait)
                     continue
                 resp.raise_for_status()
                 return await resp.text(encoding="utf-8")
