@@ -1,79 +1,47 @@
 import asyncio
-import nodriver as uc
+import aiohttp
 from logger import log
 
-
-class BrowserFetcher:
-    """Uses nodriver (undetected Chrome) to fetch pages through Cloudflare."""
-
-    def __init__(self):
-        self._browser = None
-        self._page = None
-        self._lock = asyncio.Lock()
-
-    async def init(self):
-        """Start browser and solve Cloudflare challenge."""
-        log.info("Starting undetected Chrome...")
-        self._browser = await uc.start()
-        self._page = await self._browser.get("https://turbo.az/autos")
-
-        log.info("Waiting for Cloudflare challenge...")
-        for i in range(60):
-            await self._page.sleep(1)
-            try:
-                title = await self._page.evaluate("document.title")
-                if "moment" not in title.lower() and "just" not in title.lower():
-                    log.info("Cloudflare solved after %ds", i)
-                    return
-            except Exception:
-                continue
-        raise RuntimeError("Cloudflare challenge not solved after 60s")
-
-    async def fetch(self, url: str, max_retries: int = 3) -> str:
-        """Fetch a URL through the browser. Sequential via lock."""
-        async with self._lock:
-            for attempt in range(max_retries):
-                try:
-                    await self._page.get(url, new_tab=False)
-                    # Wait for content
-                    for _ in range(15):
-                        await self._page.sleep(0.2)
-                        content = await self._page.get_content()
-                        if len(content) > 3000 and "Just a moment" not in content[:500]:
-                            return content
-                    # Final attempt
-                    content = await self._page.get_content()
-                    if len(content) > 3000:
-                        return content
-                    log.warning("Short response for %s (%d chars), retry %d", url, len(content), attempt + 1)
-                except Exception as e:
-                    if attempt == max_retries - 1:
-                        raise
-                    log.warning("Fetch error for %s: %s (retry %d)", url, e, attempt + 1)
-                    await asyncio.sleep(1)
-            raise RuntimeError(f"Failed to fetch {url}")
-
-    def close(self):
-        if self._browser:
-            self._browser.stop()
-            self._browser = None
+USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36"
 
 
-_fetcher = BrowserFetcher()
+def get_headers() -> dict:
+    return {
+        "User-Agent": USER_AGENT,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "az,en;q=0.9",
+    }
 
 
-async def init_browser():
-    """Initialize browser. Call before starting workers."""
-    await _fetcher.init()
-
-
-async def fetch(session, url: str, max_retries: int = 3, **kwargs) -> str:
-    """Fetch a URL through the browser.
-
-    The session param is kept for API compatibility but not used.
-    """
-    return await _fetcher.fetch(url, max_retries=max_retries)
-
-
-def close_browser():
-    _fetcher.close()
+async def fetch(
+    session: aiohttp.ClientSession,
+    url: str,
+    max_retries: int = 3,
+    backoff: float = 1.5,
+    timeout: int = 15,
+) -> str:
+    """Fetch a URL with retries and exponential backoff."""
+    for attempt in range(max_retries):
+        try:
+            async with session.get(
+                url,
+                headers=get_headers(),
+                timeout=aiohttp.ClientTimeout(total=timeout),
+            ) as resp:
+                if resp.status == 429:
+                    wait = (2 ** attempt) * 2
+                    log.warning("429 on %s — waiting %ds", url, wait)
+                    await asyncio.sleep(wait)
+                    continue
+                if resp.status == 403:
+                    wait = 30 * (attempt + 1)
+                    log.warning("403 — Cloudflare cooldown %ds (attempt %d/%d)", wait, attempt + 1, max_retries)
+                    await asyncio.sleep(wait)
+                    continue
+                resp.raise_for_status()
+                return await resp.text(encoding="utf-8")
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            if attempt == max_retries - 1:
+                raise
+            await asyncio.sleep(backoff ** (attempt + 1))
+    raise aiohttp.ClientError(f"Failed to fetch {url} after {max_retries} retries")
