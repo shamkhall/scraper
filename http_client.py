@@ -1,7 +1,6 @@
 import asyncio
-import random
 import aiohttp
-from playwright.async_api import async_playwright
+import nodriver as uc
 from logger import log
 
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -16,7 +15,7 @@ def get_headers() -> dict:
 
 
 class CloudflareSolver:
-    """Solves Cloudflare challenges via Playwright and provides cookies for aiohttp."""
+    """Solves Cloudflare challenges via nodriver and provides cookies for aiohttp."""
 
     def __init__(self):
         self._cookies: dict[str, str] = {}
@@ -31,40 +30,39 @@ class CloudflareSolver:
             return self._cookies
 
     async def _solve(self) -> dict[str, str]:
-        """Open a real browser, solve the Cloudflare challenge, extract cookies."""
-        log.info("Solving Cloudflare challenge via browser...")
-        async with async_playwright() as p:
-            browser = await p.chromium.launch(
-                headless=False,
-                args=["--disable-blink-features=AutomationControlled"],
-            )
-            context = await browser.new_context(
-                user_agent=USER_AGENT,
-                viewport={"width": 1920, "height": 1080},
-            )
-            page = await context.new_page()
+        """Open undetected Chrome, solve the Cloudflare challenge, extract cookies."""
+        log.info("Solving Cloudflare challenge via nodriver...")
+        browser = await uc.start()
+        page = await browser.get("https://turbo.az/autos")
 
-            await page.goto("https://turbo.az/autos", wait_until="domcontentloaded", timeout=30000)
-
-            # Wait for challenge to resolve — poll for real content
-            for i in range(60):
-                await page.wait_for_timeout(1000)
-                title = await page.title()
-                if "moment" not in title.lower():
+        # Wait for challenge to resolve
+        solved = False
+        for i in range(60):
+            await page.sleep(1)
+            try:
+                title = await page.evaluate("document.title")
+                if "moment" not in title.lower() and "just" not in title.lower():
+                    solved = True
                     break
-            else:
-                await browser.close()
-                raise RuntimeError("Cloudflare challenge not solved after 60s — solve it manually in the browser window")
+            except Exception:
+                continue
 
-            log.info("Cloudflare challenge solved!")
+        if not solved:
+            browser.stop()
+            raise RuntimeError("Cloudflare challenge not solved after 60s")
 
-            # Extract cookies
-            raw_cookies = await context.cookies()
-            cookies = {c["name"]: c["value"] for c in raw_cookies if "turbo.az" in c.get("domain", "")}
-            log.info("Got %d cookies from browser", len(cookies))
+        log.info("Cloudflare challenge solved!")
 
-            await browser.close()
-            return cookies
+        # Extract cookies
+        all_cookies = await browser.cookies.get_all()
+        cookies = {}
+        for c in all_cookies:
+            if "turbo" in getattr(c, "domain", ""):
+                cookies[c.name] = c.value
+
+        log.info("Got %d cookies from browser", len(cookies))
+        browser.stop()
+        return cookies
 
 
 # Global solver instance
@@ -80,7 +78,7 @@ async def fetch(
 ) -> str:
     """Fetch a URL with retries and exponential backoff.
 
-    On 403, refreshes Cloudflare cookies via browser and retries.
+    On 403, refreshes Cloudflare cookies via nodriver and retries.
     """
     cookies = await _solver.get_cookies()
 
@@ -98,7 +96,7 @@ async def fetch(
                     await asyncio.sleep(wait)
                     continue
                 if resp.status == 403:
-                    log.warning("403 on %s — refreshing Cloudflare cookies (attempt %d/%d)", url, attempt + 1, max_retries)
+                    log.warning("403 on %s — refreshing cookies (attempt %d/%d)", url, attempt + 1, max_retries)
                     cookies = await _solver.get_cookies(force_refresh=True)
                     continue
                 resp.raise_for_status()
