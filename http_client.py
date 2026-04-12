@@ -54,14 +54,29 @@ class CloudflareSolver:
         log.info("Cloudflare challenge solved!")
 
         # Extract cookies
-        all_cookies = await browser.cookies.get_all()
-        cookies = {}
-        for c in all_cookies:
-            if "turbo" in getattr(c, "domain", ""):
-                cookies[c.name] = c.value
+        try:
+            all_cookies = await browser.cookies.get_all()
+            log.info("Raw cookies: %d total", len(all_cookies))
+            cookies = {}
+            for c in all_cookies:
+                domain = getattr(c, "domain", "")
+                name = getattr(c, "name", "")
+                value = getattr(c, "value", "")
+                if "turbo" in domain:
+                    cookies[name] = value
+            log.info("Got %d turbo.az cookies: %s", len(cookies), list(cookies.keys()))
+        except Exception as e:
+            log.error("Failed to extract cookies: %s", e)
+            cookies = {}
+        finally:
+            try:
+                browser.stop()
+            except Exception:
+                pass
 
-        log.info("Got %d cookies from browser", len(cookies))
-        browser.stop()
+        if not cookies:
+            raise RuntimeError("No cookies extracted from browser")
+
         return cookies
 
 
