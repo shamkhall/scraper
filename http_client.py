@@ -1,4 +1,6 @@
 import asyncio
+import shutil
+import tempfile
 import aiohttp
 import browser_cookie3
 from logger import log
@@ -15,9 +17,22 @@ def get_headers() -> dict:
 
 
 def load_chrome_cookies() -> dict[str, str]:
-    """Read turbo.az cookies from Chrome's cookie store."""
+    """Read turbo.az cookies from Chrome's cookie store.
+
+    Copies the cookie file first so Chrome can stay open.
+    """
+    import os
+    cookie_path = os.path.expandvars(
+        r"%LOCALAPPDATA%\Google\Chrome\User Data\Default\Cookies"
+    )
+
+    # Copy cookie file to temp so Chrome doesn't lock us out
+    tmp = None
     try:
-        cj = browser_cookie3.chrome(domain_name=".turbo.az")
+        tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".db")
+        tmp.close()
+        shutil.copy2(cookie_path, tmp.name)
+        cj = browser_cookie3.chrome(domain_name=".turbo.az", cookie_file=tmp.name)
         cookies = {c.name: c.value for c in cj}
         log.info("Loaded %d cookies from Chrome: %s", len(cookies), list(cookies.keys()))
         return cookies
@@ -25,10 +40,15 @@ def load_chrome_cookies() -> dict[str, str]:
         log.error("Failed to read Chrome cookies: %s", e)
         raise RuntimeError(
             "Could not read Chrome cookies. Make sure:\n"
-            "  1. Chrome is closed (or use --copy flag)\n"
-            "  2. You have visited turbo.az in Chrome recently\n"
-            "  3. The Cloudflare challenge was solved in your browser"
+            "  1. You have visited turbo.az in Chrome recently\n"
+            "  2. The page loaded fully (not stuck on 'Just a moment')"
         ) from e
+    finally:
+        if tmp:
+            try:
+                os.unlink(tmp.name)
+            except OSError:
+                pass
 
 
 _cookies: dict[str, str] = {}
