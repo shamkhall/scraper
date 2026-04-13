@@ -1,4 +1,4 @@
-# turbo.az Car Scraper
+# Car Data Scraper
 
 High-speed async scraper for all ~42,500 active car listings on [turbo.az](https://turbo.az), stored in MongoDB.
 
