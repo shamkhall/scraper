@@ -88,17 +88,28 @@ class Coordinator:
             log.warning("%s: page 1 returned 0 URLs — may be a bad response", make_name)
         await self._process_listing_html(html)
 
-        # Fetch remaining pages one at a time (not batched — browser is sequential)
-        for page in range(2, total_pages + 1):
-            try:
-                page_html = await fetch(
+        # Fetch remaining pages in batches
+        for batch_start in range(2, total_pages + 1, self.cfg.PAGE_BATCH_SIZE):
+            batch_end = min(batch_start + self.cfg.PAGE_BATCH_SIZE, total_pages + 1)
+            batch_pages = range(batch_start, batch_end)
+
+            tasks = [
+                fetch(
                     self.session,
                     f"{base_url}&page={page}",
                     max_retries=self.cfg.MAX_RETRIES,
+                    timeout=self.cfg.REQUEST_TIMEOUT,
                 )
-                await self._process_listing_html(page_html)
-            except Exception as e:
-                log.warning("%s page %d failed: %s", make_name, page, e)
+                for page in batch_pages
+            ]
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+
+            for i, result in enumerate(results):
+                page_num = batch_start + i
+                if isinstance(result, Exception):
+                    log.warning("%s page %d failed: %s", make_name, page_num, result)
+                    continue
+                await self._process_listing_html(result)
 
         log.info(
             "%s: %d pages | Queued: %d | Skipped: %d",

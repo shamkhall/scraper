@@ -4,78 +4,96 @@ Rescrapes:
   1. The 100 listings where make is null (scraped before Cloudflare was stable)
   2. All listings to populate VIN (parser bug — now fixed)
 
-Uses the browser fetcher to get through Cloudflare.
+Uses aiohttp with multiple workers for speed.
 """
 import asyncio
 import sys
 import aiohttp
 from config import Config
 from db import MongoDB
-from http_client import init_browser, close_browser, fetch
+from http_client import fetch
 from logger import log, setup_logger
 from parser import parse_car_detail
 
 
-async def rescrape_urls(urls: list[str], db: MongoDB, session):
-    """Rescrape a list of URLs and upsert results."""
-    success = 0
-    failed = 0
-    for i, url in enumerate(urls):
+async def worker(worker_id: int, queue: asyncio.Queue, session, db: MongoDB, stats: dict):
+    while True:
+        url = await queue.get()
+        if url is None:
+            queue.task_done()
+            break
         try:
-            html = await fetch(session, url)
+            html = await fetch(session, url, max_retries=3)
             car = parse_car_detail(html, url)
             doc = car.to_mongo_doc()
             await db.upsert_listing(doc)
-            success += 1
-            if (i + 1) % 50 == 0:
-                log.info("Progress: %d/%d (success=%d failed=%d)", i + 1, len(urls), success, failed)
+            stats["success"] += 1
         except Exception as e:
             log.warning("Failed %s: %s", url, e)
-            failed += 1
-    log.info("Done. Success: %d, Failed: %d", success, failed)
+            stats["failed"] += 1
+        finally:
+            queue.task_done()
+
+        if (stats["success"] + stats["failed"]) % 100 == 0:
+            log.info("Progress: %d success, %d failed", stats["success"], stats["failed"])
 
 
 async def main():
     cfg = Config()
     setup_logger(level=cfg.LOG_LEVEL)
 
+    num_workers = cfg.MAX_WORKERS
+    if "--workers" in sys.argv:
+        idx = sys.argv.index("--workers")
+        num_workers = int(sys.argv[idx + 1])
+
+    mode = None
+    for arg in sys.argv[1:]:
+        if arg in ("broken", "vin"):
+            mode = arg
+
+    if not mode:
+        print("Usage:")
+        print("  python fix_data.py broken [--workers N]   # rescrape broken records (make=null)")
+        print("  python fix_data.py vin [--workers N]      # backfill VIN on listings missing it")
+        return
+
     db = MongoDB(cfg)
 
-    mode = sys.argv[1] if len(sys.argv) > 1 else "help"
-
     if mode == "broken":
-        # Find listings with null make (broken records)
         cursor = db.listings.find({"make": None}, projection={"_id": 1, "url": 1})
-        urls = [doc["url"] async for doc in cursor]
-        log.info("Found %d broken records to rescrape", len(urls))
     elif mode == "vin":
-        # Find listings without VIN (for backfill)
         cursor = db.listings.find({"vin": None, "make": {"$ne": None}}, projection={"_id": 1, "url": 1})
-        urls = [doc["url"] async for doc in cursor]
-        log.info("Found %d records without VIN to backfill", len(urls))
-    elif mode == "help":
-        print("Usage:")
-        print("  python fix_data.py broken   # rescrape 100 broken records")
-        print("  python fix_data.py vin      # backfill VIN field on all records")
-        db.close()
-        return
-    else:
-        log.error("Unknown mode: %s", mode)
-        db.close()
-        return
+
+    urls = [doc["url"] async for doc in cursor]
+    log.info("Found %d URLs to rescrape (mode=%s, workers=%d)", len(urls), mode, num_workers)
 
     if not urls:
         log.info("Nothing to do")
         db.close()
         return
 
-    await init_browser()
+    queue = asyncio.Queue(maxsize=num_workers * 4)
+    stats = {"success": 0, "failed": 0}
+
+    connector = aiohttp.TCPConnector(limit=num_workers + 5)
     try:
-        async with aiohttp.ClientSession() as session:
-            await rescrape_urls(urls, db, session)
+        async with aiohttp.ClientSession(connector=connector) as session:
+            workers = [
+                asyncio.create_task(worker(i, queue, session, db, stats))
+                for i in range(num_workers)
+            ]
+
+            for url in urls:
+                await queue.put(url)
+            for _ in range(num_workers):
+                await queue.put(None)
+
+            await asyncio.gather(*workers)
+
+        log.info("Done. Success: %d, Failed: %d", stats["success"], stats["failed"])
     finally:
         db.close()
-        close_browser()
 
 
 if __name__ == "__main__":
