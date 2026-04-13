@@ -1,5 +1,6 @@
 import asyncio
 import random
+import time
 import aiohttp
 from logger import log
 
@@ -20,6 +21,43 @@ def get_headers() -> dict:
     }
 
 
+class RequestCounter:
+    """Tracks HTTP requests sent to turbo.az and logs the rate every 15s."""
+
+    def __init__(self):
+        self.total = 0
+        self.blocked_403 = 0
+        self.rate_limited_429 = 0
+        self._start = time.monotonic()
+        self._last_log = self._start
+        self._last_total = 0
+        self._lock = asyncio.Lock()
+
+    async def record(self, status: int):
+        async with self._lock:
+            self.total += 1
+            if status == 403:
+                self.blocked_403 += 1
+            elif status == 429:
+                self.rate_limited_429 += 1
+
+            now = time.monotonic()
+            if now - self._last_log >= 15:
+                window = now - self._last_log
+                window_count = self.total - self._last_total
+                rate = window_count / window
+                avg_rate = self.total / (now - self._start)
+                log.info(
+                    "HTTP: %d reqs total | %.1f req/s (last 15s) | %.1f req/s (avg) | 403=%d 429=%d",
+                    self.total, rate, avg_rate, self.blocked_403, self.rate_limited_429,
+                )
+                self._last_log = now
+                self._last_total = self.total
+
+
+counter = RequestCounter()
+
+
 async def fetch(
     session: aiohttp.ClientSession,
     url: str,
@@ -27,12 +65,7 @@ async def fetch(
     backoff: float = 1.5,
     timeout: int = 15,
 ) -> str:
-    """Fetch a URL with retries and exponential backoff.
-
-    Returns the response body as a string.
-    On 403 (Cloudflare), waits and retries.
-    On 429 (rate limited), waits longer and retries.
-    """
+    """Fetch a URL with retries and exponential backoff."""
     for attempt in range(max_retries):
         try:
             async with session.get(
@@ -40,6 +73,7 @@ async def fetch(
                 headers=get_headers(),
                 timeout=aiohttp.ClientTimeout(total=timeout),
             ) as resp:
+                await counter.record(resp.status)
                 if resp.status == 429:
                     wait = (2 ** attempt) * 2
                     log.warning("429 on %s — waiting %ds", url, wait)
