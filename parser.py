@@ -237,7 +237,13 @@ def parse_car_detail(raw_html: str, url: str) -> CarListing:
     previous_owners = safe_int(props.get("Sahiblər"))
 
     # 14. VIN
-    vin = props.get("VIN-kod")
+    # VIN is in its own section, not in the properties table
+    vin = None
+    vin_els = tree.xpath('//div[contains(@class, "product-vin__title")]//span[contains(@class, "js-copy-text")]')
+    if vin_els:
+        vin = vin_els[0].text_content().strip()
+    else:
+        vin = props.get("VIN-kod")  # fallback
 
     return CarListing(
         listing_id=listing_id,
