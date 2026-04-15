@@ -4,3 +4,5 @@ __pycache__/
 .env
 *.egg-info/
 tests/fixtures/*.html
+logs/
+*.log
