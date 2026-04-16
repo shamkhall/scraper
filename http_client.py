@@ -42,26 +42,32 @@ counter = RequestCounter()
 class BrowserFetcher:
     """Uses nodriver (undetected Chrome) to fetch pages through Cloudflare.
 
-    Auto-restarts the browser if Cloudflare re-challenges mid-scrape.
+    Auto-restarts the browser on Cloudflare re-challenges, timeouts, and QUIC errors.
     """
 
     def __init__(self):
         self._browser = None
         self._page = None
         self._lock = asyncio.Lock()
-        self._consecutive_cf_fails = 0
+        self._consecutive_fails = 0
+        self._max_consecutive_before_restart = 3
 
     async def _start_browser(self):
         """Start browser and solve Cloudflare challenge."""
-        # Close existing browser if any
         if self._browser:
             try:
                 self._browser.stop()
             except Exception:
                 pass
+            await asyncio.sleep(2)
 
         log.info("Starting undetected Chrome...")
-        self._browser = await uc.start()
+        self._browser = await uc.start(
+            browser_args=[
+                "--disable-features=OptimizationGuideModelDownloading",
+                "--disable-quic",  # Prevents ERR_QUIC_PROTOCOL_ERROR
+            ]
+        )
         self._page = await self._browser.get("https://turbo.az/autos")
 
         log.info("Waiting for Cloudflare challenge...")
@@ -71,7 +77,7 @@ class BrowserFetcher:
                 title = await self._page.evaluate("document.title")
                 if "moment" not in title.lower() and "just" not in title.lower():
                     log.info("Cloudflare solved after %ds", i)
-                    self._consecutive_cf_fails = 0
+                    self._consecutive_fails = 0
                     return
             except Exception:
                 continue
@@ -80,7 +86,17 @@ class BrowserFetcher:
     async def init(self):
         await self._start_browser()
 
-    async def fetch(self, url: str, max_retries: int = 3) -> str:
+    async def _maybe_restart(self, reason: str) -> bool:
+        """Restart browser if too many consecutive failures. Returns True if restarted."""
+        self._consecutive_fails += 1
+        if self._consecutive_fails >= self._max_consecutive_before_restart:
+            log.info("%s (consecutive: %d) — restarting browser...", reason, self._consecutive_fails)
+            await self._start_browser()
+            return True
+        return False
+
+    async def fetch(self, url: str, max_retries: int = 5) -> str:
+        """Fetch with up to 5 retries. Browser restarts don't count as wasted retries."""
         async with self._lock:
             for attempt in range(max_retries):
                 try:
@@ -91,19 +107,9 @@ class BrowserFetcher:
                             timeout=20,
                         )
                     except asyncio.TimeoutError:
-                        self._consecutive_cf_fails += 1
-                        log.warning(
-                            "Navigation timeout for %s (consecutive fails: %d, attempt %d/%d)",
-                            url, self._consecutive_cf_fails, attempt + 1, max_retries,
-                        )
-                        # After 3 consecutive failures, restart browser
-                        if self._consecutive_cf_fails >= 3:
-                            log.info("Too many consecutive timeouts — restarting browser...")
-                            await self._start_browser()
-                            continue
-                        if attempt == max_retries - 1:
-                            raise
-                        await asyncio.sleep(2)
+                        restarted = await self._maybe_restart("Navigation timeout")
+                        if not restarted:
+                            log.warning("Timeout for %s (attempt %d/%d)", url, attempt + 1, max_retries)
                         continue
 
                     # Wait for real content
@@ -112,44 +118,33 @@ class BrowserFetcher:
                         content = await self._page.get_content()
                         if len(content) > 3000 and not _is_cloudflare_page(content):
                             await counter.record()
-                            self._consecutive_cf_fails = 0
+                            self._consecutive_fails = 0
                             return content
 
                     # Final check
                     content = await self._page.get_content()
                     if len(content) > 3000 and not _is_cloudflare_page(content):
                         await counter.record()
-                        self._consecutive_cf_fails = 0
+                        self._consecutive_fails = 0
                         return content
 
-                    # If we're here, the page is either too small or Cloudflare
+                    # Cloudflare page?
                     if _is_cloudflare_page(content):
-                        self._consecutive_cf_fails += 1
-                        log.warning(
-                            "Cloudflare re-challenge detected (consecutive: %d), attempt %d/%d",
-                            self._consecutive_cf_fails, attempt + 1, max_retries,
-                        )
-                        # Restart browser to re-solve
-                        log.info("Restarting browser to re-solve Cloudflare...")
-                        await self._start_browser()
+                        await self._maybe_restart("Cloudflare re-challenge")
                         continue
                     else:
-                        log.warning("Short/bad response for %s (%d chars), retry %d", url, len(content), attempt + 1)
+                        log.warning("Short response for %s (%d chars), attempt %d/%d", url, len(content), attempt + 1, max_retries)
 
-                except asyncio.TimeoutError:
-                    raise
                 except RuntimeError as e:
-                    if "Cloudflare" in str(e):
+                    if "Cloudflare challenge not solved" in str(e):
                         raise
-                    if attempt == max_retries - 1:
-                        raise
-                    log.warning("Fetch error for %s: %s (retry %d)", url, e, attempt + 1)
-                    await asyncio.sleep(2)
+                    log.warning("Error for %s: %s (attempt %d/%d)", url, e, attempt + 1, max_retries)
+                    await self._maybe_restart("Runtime error")
                 except Exception as e:
-                    if attempt == max_retries - 1:
-                        raise
-                    log.warning("Fetch error for %s: %s (retry %d)", url, e, attempt + 1)
-                    await asyncio.sleep(2)
+                    log.warning("Error for %s: %s (attempt %d/%d)", url, e, attempt + 1, max_retries)
+                    restarted = await self._maybe_restart(f"Exception: {type(e).__name__}")
+                    if not restarted:
+                        await asyncio.sleep(2)
 
             raise RuntimeError(f"Failed to fetch {url} after {max_retries} retries")
 
@@ -170,7 +165,8 @@ async def init_browser():
 
 
 async def fetch(session, url: str, max_retries: int = 3, **kwargs) -> str:
-    return await _fetcher.fetch(url, max_retries=max_retries)
+    # Browser gets 5 retries regardless of caller's max_retries
+    return await _fetcher.fetch(url, max_retries=5)
 
 
 def close_browser():
