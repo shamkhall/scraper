@@ -91,7 +91,16 @@ class BrowserFetcher:
                             timeout=20,
                         )
                     except asyncio.TimeoutError:
-                        log.warning("Navigation timeout for %s (attempt %d)", url, attempt + 1)
+                        self._consecutive_cf_fails += 1
+                        log.warning(
+                            "Navigation timeout for %s (consecutive fails: %d, attempt %d/%d)",
+                            url, self._consecutive_cf_fails, attempt + 1, max_retries,
+                        )
+                        # After 3 consecutive failures, restart browser
+                        if self._consecutive_cf_fails >= 3:
+                            log.info("Too many consecutive timeouts — restarting browser...")
+                            await self._start_browser()
+                            continue
                         if attempt == max_retries - 1:
                             raise
                         await asyncio.sleep(2)
