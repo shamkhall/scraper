@@ -18,6 +18,7 @@ class Config:
     REQUEST_TIMEOUT: int = field(default_factory=lambda: int(os.getenv("REQUEST_TIMEOUT", "15")))
     MAX_RETRIES: int = field(default_factory=lambda: int(os.getenv("MAX_RETRIES", "3")))
     RETRY_BACKOFF: float = 1.5
+    RATE_LIMIT_RPS: float = field(default_factory=lambda: float(os.getenv("RATE_LIMIT_RPS", "2.0")))
 
     QUEUE_MAXSIZE_MULTIPLIER: int = 4
     LOG_LEVEL: str = field(default_factory=lambda: os.getenv("LOG_LEVEL", "INFO"))
