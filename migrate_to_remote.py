@@ -1,12 +1,13 @@
 """Migrate local turbo.az scraped data to remote cars-clean database.
 
 1. Deletes old turbo.az records from remote listings
-2. Transforms local records to match remote schema
+2. Transforms local records to match remote schema (with fuzzy carId matching)
 3. Inserts into remote in batches
 
 Usage: python migrate_to_remote.py
 """
 import asyncio
+import re
 from motor.motor_asyncio import AsyncIOMotorClient
 from logger import log, setup_logger
 
@@ -17,14 +18,114 @@ REMOTE_DB = "cars-clean"
 
 BATCH_SIZE = 500
 
+# turbo.az brand → cars collection brand
+BRAND_ALIASES = {
+    "mercedes": "mercedes-benz",
+    "mercedes-maybach": "mercedes-benz",
+    "lada (vaz)": "lada",
+    "bmw alpina": "bmw",
+    "gwm (great wall motor)": "great wall",
+    "lynk & co": "lynk",
+    "rox (polar stone)": "rox",
+}
 
-def transform(doc: dict, car_id_map: dict) -> dict:
+
+class CarIdMatcher:
+    """Matches (brand, model) from turbo.az to carId in the cars collection.
+
+    Matching strategy (in order):
+    1. Exact (brand, model) match
+    2. Brand alias + exact model
+    3. Strip parenthesized suffixes: "fusion (north america)" → "fusion"
+    4. Strip GAZ-style prefixes: "gazel (33021)" → "33021"
+    5. Model contains a known car model (longest match wins)
+    6. Known car model contains the turbo.az model
+    """
+
+    def __init__(self):
+        # (brand, model) → carId
+        self._exact: dict[tuple[str, str], str] = {}
+        # brand → [(model, carId)] sorted by model length desc for longest match
+        self._by_brand: dict[str, list[tuple[str, str]]] = {}
+
+    def load(self, cars: list[dict]):
+        for car in cars:
+            brand = (car.get("brand") or "").lower().strip()
+            model = (car.get("model") or "").lower().strip()
+            car_id = car["_id"]
+            if brand and model:
+                self._exact[(brand, model)] = car_id
+                self._by_brand.setdefault(brand, []).append((model, car_id))
+
+        # Sort models by length desc (prefer longer/more specific matches)
+        for brand in self._by_brand:
+            self._by_brand[brand].sort(key=lambda x: len(x[0]), reverse=True)
+
+    def match(self, brand: str, model: str) -> str | None:
+        brand = brand.lower().strip()
+        model = model.lower().strip()
+
+        # 1. Exact match
+        car_id = self._exact.get((brand, model))
+        if car_id:
+            return car_id
+
+        # 2. Brand alias + exact model
+        alias = BRAND_ALIASES.get(brand, brand)
+        if alias != brand:
+            car_id = self._exact.get((alias, model))
+            if car_id:
+                return car_id
+
+        # Resolve brand for fuzzy matching
+        resolved_brand = alias if alias in self._by_brand else brand
+        brand_models = self._by_brand.get(resolved_brand, [])
+        if not brand_models:
+            return None
+
+        # 3. Strip parenthesized suffixes: "fusion (north america)" → "fusion"
+        cleaned = re.sub(r"\s*\(.*?\)\s*", " ", model).strip()
+        if cleaned != model:
+            car_id = self._exact.get((resolved_brand, cleaned))
+            if car_id:
+                return car_id
+
+        # 4. Strip prefix names: "gazel (33021)" → extract "33021"
+        paren_match = re.search(r"\(([^)]+)\)", model)
+        if paren_match:
+            inner = paren_match.group(1).strip()
+            car_id = self._exact.get((resolved_brand, inner))
+            if car_id:
+                return car_id
+
+        # 5. turbo.az model contains a known car model (longest match wins)
+        for car_model, car_id in brand_models:
+            if car_model in model:
+                return car_id
+
+        # 6. Known car model contains the turbo.az model
+        for car_model, car_id in brand_models:
+            if model in car_model:
+                return car_id
+
+        # 7. Try cleaned model for contains match
+        if cleaned != model:
+            for car_model, car_id in brand_models:
+                if car_model in cleaned or cleaned in car_model:
+                    return car_id
+
+        return None
+
+
+def transform(doc: dict, matcher: CarIdMatcher) -> dict:
     """Transform a local scraper doc to the remote schema."""
     brand = (doc.get("make") or "").lower().strip()
     model = (doc.get("model") or "").lower().strip()
 
-    # Find carId from the cars collection
-    car_id = car_id_map.get((brand, model))
+    car_id = matcher.match(brand, model)
+
+    # Resolve brand alias for storage
+    stored_brand = BRAND_ALIASES.get(brand, brand)
 
     # Engine volume: local is liters (2.0), remote is cc (2000)
     engine_cc = None
@@ -73,7 +174,7 @@ def transform(doc: dict, car_id_map: dict) -> dict:
 
     return {
         "carId": car_id,
-        "brand": brand or None,
+        "brand": stored_brand or None,
         "model": model or None,
         "source": "turbo.az",
         "year": doc.get("year"),
@@ -96,18 +197,6 @@ def transform(doc: dict, car_id_map: dict) -> dict:
     }
 
 
-async def build_car_id_map(remote_db) -> dict:
-    """Build a (brand, model) -> carId mapping from the cars collection."""
-    car_map = {}
-    cursor = remote_db["cars"].find({}, {"_id": 1, "brand": 1, "model": 1})
-    async for car in cursor:
-        brand = (car.get("brand") or "").lower().strip()
-        model = (car.get("model") or "").lower().strip()
-        if brand and model:
-            car_map[(brand, model)] = car["_id"]
-    return car_map
-
-
 async def main():
     setup_logger()
 
@@ -123,10 +212,13 @@ async def main():
     local_count = await local_coll.count_documents({})
     log.info("Local records: %d", local_count)
 
-    # Build carId mapping
-    log.info("Building carId map from remote cars collection...")
-    car_id_map = await build_car_id_map(remote_db)
-    log.info("Car map: %d brand/model pairs", len(car_id_map))
+    # Build matcher from cars collection
+    log.info("Building carId matcher from remote cars collection...")
+    cars_cursor = remote_db["cars"].find({}, {"_id": 1, "brand": 1, "model": 1})
+    cars_list = await cars_cursor.to_list(length=10000)
+    matcher = CarIdMatcher()
+    matcher.load(cars_list)
+    log.info("Loaded %d cars for matching", len(cars_list))
 
     # Delete old turbo.az records from remote
     log.info("Deleting old turbo.az records from remote...")
@@ -137,27 +229,39 @@ async def main():
     log.info("Migrating %d records...", local_count)
     batch = []
     migrated = 0
-    matched_car_ids = 0
+    matched = 0
+    unmatched_pairs = {}
 
     cursor = local_coll.find({"make": {"$ne": None}})
     async for doc in cursor:
-        transformed = transform(doc, car_id_map)
+        transformed = transform(doc, matcher)
         if transformed["carId"]:
-            matched_car_ids += 1
+            matched += 1
+        else:
+            key = (transformed["brand"], transformed["model"])
+            unmatched_pairs[key] = unmatched_pairs.get(key, 0) + 1
         batch.append(transformed)
 
         if len(batch) >= BATCH_SIZE:
             await remote_coll.insert_many(batch)
             migrated += len(batch)
             if migrated % 5000 == 0:
-                log.info("Migrated %d/%d (carId matched: %d)", migrated, local_count, matched_car_ids)
+                log.info("Migrated %d/%d (matched: %d)", migrated, local_count, matched)
             batch = []
 
     if batch:
         await remote_coll.insert_many(batch)
         migrated += len(batch)
 
-    log.info("Done. Migrated %d records (%d with carId matched)", migrated, matched_car_ids)
+    log.info("Done. Migrated %d records (%d matched, %d unmatched)",
+             migrated, matched, migrated - matched)
+
+    # Report top unmatched
+    if unmatched_pairs:
+        top = sorted(unmatched_pairs.items(), key=lambda x: x[1], reverse=True)[:20]
+        log.info("Top unmatched brand/model pairs:")
+        for (brand, model), count in top:
+            log.info("  %s / %s: %d", brand, model, count)
 
     # Verify
     new_count = await remote_coll.count_documents({"source": "turbo.az"})
